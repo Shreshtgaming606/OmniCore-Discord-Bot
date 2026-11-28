@@ -13,7 +13,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use mongodb::bson::doc;
 use once_cell::sync::OnceCell;
-use poise::serenity_prelude::GuildId;
+use poise::serenity_prelude::{GuildId, Permissions};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::Value;
@@ -132,7 +132,7 @@ fn secure_headers(response: &mut Response) {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"));
 }
 
 fn error_page(status: StatusCode, message: &str) -> Response {
@@ -345,7 +345,7 @@ pub fn maybe_start(
             .route("/connect/validate", post(validate))
             .route("/connect/pair", post(pair))
             .route("/connect/disconnect", post(disconnect))
-            .layer(axum::extract::DefaultBodyLimit::max(8_192))
+            .layer(axum::extract::DefaultBodyLimit::max(32_768))
             .with_state(portal);
         let listener = match tokio::net::TcpListener::bind("0.0.0.0:8098").await {
             Ok(listener) => listener,
@@ -567,6 +567,81 @@ async fn callback(
 }
 
 impl Portal {
+    async fn management_choices(&self, guild: u64) -> Option<management::GuildChoices> {
+        let authorization = format!("Bot {}", self.bot_token.as_str());
+        let channels = self
+            .http
+            .get(format!(
+                "https://discord.com/api/v10/guilds/{guild}/channels"
+            ))
+            .header("Authorization", &authorization)
+            .send()
+            .await
+            .ok()?;
+        if !channels.status().is_success() {
+            return None;
+        }
+        let channels = channels.json::<Value>().await.ok()?;
+        let roles = self
+            .http
+            .get(format!("https://discord.com/api/v10/guilds/{guild}/roles"))
+            .header("Authorization", &authorization)
+            .send()
+            .await
+            .ok()?;
+        if !roles.status().is_success() {
+            return None;
+        }
+        let roles = roles.json::<Value>().await.ok()?;
+        let mut result = management::GuildChoices::default();
+        let everyone = guild.to_string();
+        for channel in channels.as_array()? {
+            if !matches!(channel.get("type").and_then(Value::as_u64), Some(0 | 5)) {
+                continue;
+            }
+            let id = channel.get("id")?.as_str()?.parse::<u64>().ok()?;
+            let name = channel.get("name")?.as_str()?.to_owned();
+            let private_log = channel
+                .get("permission_overwrites")
+                .and_then(Value::as_array)
+                .is_some_and(|overwrites| {
+                    overwrites.iter().any(|overwrite| {
+                        overwrite.get("id").and_then(Value::as_str) == Some(everyone.as_str())
+                            && overwrite.get("type").and_then(Value::as_u64) == Some(0)
+                            && overwrite
+                                .get("deny")
+                                .and_then(Value::as_str)
+                                .and_then(|bits| bits.parse::<u64>().ok())
+                                .is_some_and(|bits| bits & Permissions::VIEW_CHANNEL.bits() != 0)
+                    })
+                });
+            result.channels.push(management::Choice {
+                id,
+                name,
+                private_log,
+            });
+        }
+        for role in roles.as_array()? {
+            let id = role.get("id")?.as_str()?.parse::<u64>().ok()?;
+            if id == guild {
+                continue;
+            }
+            let name = role.get("name")?.as_str()?.to_owned();
+            result.roles.push(management::Choice {
+                id,
+                name,
+                private_log: false,
+            });
+        }
+        result
+            .channels
+            .sort_by_key(|choice| choice.name.to_lowercase());
+        result
+            .roles
+            .sort_by_key(|choice| choice.name.to_lowercase());
+        Some(result)
+    }
+
     async fn management_guild(&self, guild: u64, user: u64) -> Option<String> {
         let response = self
             .http
@@ -670,8 +745,8 @@ async fn management_get(
         );
     };
     let provider = match portal.service.connection(guild).await {
-        Ok(Some(c)) => format!("{} / {}", c.provider.name(), c.model),
-        Ok(None) => "No provider connected".to_string(),
+        Ok(Some(c)) => Some(format!("{} / {}", c.provider.name(), c.model)),
+        Ok(None) => None,
         Err(_) => {
             return error_page(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -679,24 +754,54 @@ async fn management_get(
             );
         }
     };
-    let Ok(approved) = database::is_ai_approved(guild).await else {
+    let Ok(collection) = database::get_collection(database::GUILD_SETTINGS) else {
         return error_page(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Local AI approval is temporarily unavailable.",
+            "Server settings are temporarily unavailable.",
         );
     };
-    let mut response = Html(management::render(
-        &name,
+    let Ok(settings) = collection
+        .find_one(doc! { "guild_id": guild.to_string() })
+        .await
+    else {
+        return error_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server settings are temporarily unavailable.",
+        );
+    };
+    let approved = settings
+        .as_ref()
+        .and_then(|s| s.get_bool("ai_approved").ok())
+        .unwrap_or(false);
+    let thinking = settings
+        .as_ref()
+        .and_then(|s| s.get_bool("ai_thinking").ok())
+        .unwrap_or(false);
+    let prompt = settings
+        .as_ref()
+        .and_then(|s| s.get_str("ai_prompt").ok())
+        .unwrap_or_default();
+    let Some(choices) = portal.management_choices(guild).await else {
+        return error_page(
+            StatusCode::BAD_GATEWAY,
+            "Could not load this server's channels and roles. Try again shortly.",
+        );
+    };
+    let view = management::ManagementView {
+        name: &name,
         guild,
-        &csrf,
-        &page_nonce,
-        &automod,
-        &limits,
-        &usage,
-        &provider,
+        csrf: &csrf,
+        page: &page_nonce,
+        automod: &automod,
+        limits: &limits,
+        usage: &usage,
+        provider: provider.as_deref(),
         approved,
-    ))
-    .into_response();
+        thinking,
+        prompt,
+        choices: &choices,
+    };
+    let mut response = Html(management::render(&view)).into_response();
     secure_headers(&mut response);
     response
 }
@@ -741,9 +846,16 @@ async fn management_save(
             "AI limits are temporarily unavailable.",
         );
     };
-    if let Err(message) = form.apply(&mut automod, &mut limits) {
-        return error_page(StatusCode::BAD_REQUEST, message);
-    }
+    let Some(choices) = portal.management_choices(guild).await else {
+        return error_page(
+            StatusCode::BAD_GATEWAY,
+            "Could not verify this server's channels and roles. Try again shortly.",
+        );
+    };
+    let extra = match form.apply(&mut automod, &mut limits, &choices) {
+        Ok(extra) => extra,
+        Err(message) => return error_page(StatusCode::BAD_REQUEST, message),
+    };
     // Consuming the session under the lock makes concurrent submissions single-use.
     let removed = portal.management_sessions.lock().await.remove(&id);
     if !removed.is_some_and(|s| {
@@ -761,7 +873,18 @@ async fn management_save(
             "Settings storage is unavailable. Run /management for a new link.",
         );
     };
-    let update = doc! { "$set": { "automod": automod.to_document(), "ai_byok": limits.to_document() }, "$setOnInsert": { "guild_id": guild.to_string(), "prefix": "!", "ai_approved": false } };
+    let mut fields = doc! { "automod": automod.to_document(), "ai_byok": limits.to_document(), "ai_thinking": extra.thinking };
+    let mut update = doc! { "$setOnInsert": { "guild_id": guild.to_string(), "prefix": "!", "ai_approved": false } };
+    match extra.prompt {
+        management::PromptChange::Keep => {}
+        management::PromptChange::Replace(value) => {
+            fields.insert("ai_prompt", value);
+        }
+        management::PromptChange::Clear => {
+            update.insert("$unset", doc! { "ai_prompt": "" });
+        }
+    }
+    update.insert("$set", fields);
     if collection
         .update_one(doc! { "guild_id": guild.to_string() }, update)
         .upsert(true)
