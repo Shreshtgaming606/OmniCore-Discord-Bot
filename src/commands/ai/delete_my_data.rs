@@ -18,7 +18,7 @@ pub(crate) async fn delete_my_data(ctx: CustomContext<'_>) -> Result<(), Error> 
     ctx.send(CreateReply::default()
         .embed(CreateEmbed::new()
             .title("AI data deletion")
-            .description("Your stored AI turns, private-chat approval, and per-user prompt preferences have been removed. DM access must be requested again. Older tool output and text mentioning you may require manual review; use /info to find an OmniCore bot owner for a full deletion request.")
+            .description("Your stored AI turns, saved server memories, private-chat approval, and per-user prompt preferences have been removed. DM access must be requested again. Older tool output and text mentioning you may require manual review; use /info to find an OmniCore bot owner for a full deletion request.")
             .timestamp(Timestamp::now())
             .color(Colour::from_rgb(0, 255, 0)))
         .ephemeral(true)).await?;

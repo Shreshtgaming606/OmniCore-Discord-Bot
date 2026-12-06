@@ -6,6 +6,8 @@ pub(crate) static DISCORD_TOKEN: OnceCell<String> = OnceCell::new();
 pub(crate) static MONGO_URI: OnceCell<String> = OnceCell::new();
 pub(crate) static OLLAMA_BASE_URL: OnceCell<String> = OnceCell::new();
 pub(crate) static OLLAMA_MODEL: OnceCell<String> = OnceCell::new();
+pub(crate) static OLLAMA_WEB_SEARCH_API_KEY: OnceCell<Option<zeroize::Zeroizing<String>>> =
+    OnceCell::new();
 pub(crate) static BOT_OWNERS: OnceCell<Vec<u64>> = OnceCell::new();
 pub(crate) static DEVELOPER_IDS: OnceCell<Vec<u64>> = OnceCell::new();
 pub(crate) static VOICE_BUILTIN_GUILDS: OnceCell<Vec<u64>> = OnceCell::new();
@@ -58,6 +60,14 @@ pub(crate) fn init_config() {
     OLLAMA_MODEL
         .set(env::var("OLLAMA_MODEL").unwrap_or_default())
         .unwrap();
+    OLLAMA_WEB_SEARCH_API_KEY
+        .set(
+            env::var("OLLAMA_WEB_SEARCH_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| zeroize::Zeroizing::new(key.trim().to_string())),
+        )
+        .unwrap_or_else(|_| panic!("Web search config initialized twice"));
 
     // Keep the legacy two-variable form for existing installations.
     let developers = match env::var("OMNICORE_OWNER_IDS") {

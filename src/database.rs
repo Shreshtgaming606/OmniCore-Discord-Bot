@@ -80,6 +80,8 @@ pub async fn ensure_indexes() -> mongodb::error::Result<()> {
         }
         if !ttl_indexes.is_empty() {
             ensure_automod_warning_index().await?;
+            ensure_ai_context_indexes().await?;
+            crate::commands::ai::memory::ensure_indexes().await?;
             log::info!("[Database] TTL indexes verified.");
             return Ok(());
         }
@@ -98,7 +100,33 @@ pub async fn ensure_indexes() -> mongodb::error::Result<()> {
         )
         .await?;
     ensure_automod_warning_index().await?;
+    ensure_ai_context_indexes().await?;
+    crate::commands::ai::memory::ensure_indexes().await?;
     log::info!("[Database] TTL indexes verified.");
+    Ok(())
+}
+
+async fn ensure_ai_context_indexes() -> mongodb::error::Result<()> {
+    let collection = get_collection(AI_TURNS)?;
+    for (name, keys) in [
+        (
+            "ai_turns_user_context",
+            doc! { "guild_id": 1, "request_user_id": 1, "createdAt": -1 },
+        ),
+        (
+            "ai_turns_channel_context",
+            doc! { "guild_id": 1, "payload.channel.id": 1, "createdAt": -1 },
+        ),
+    ] {
+        collection
+            .create_index(
+                IndexModel::builder()
+                    .keys(keys)
+                    .options(IndexOptions::builder().name(name.to_string()).build())
+                    .build(),
+            )
+            .await?;
+    }
     Ok(())
 }
 
@@ -254,67 +282,67 @@ pub async fn insert_ai_turn(
     Ok(())
 }
 
-pub async fn recent_ai_turns(guild_id: &str, limit: i64) -> mongodb::error::Result<Vec<Document>> {
-    let docs: Vec<Document> = get_collection(AI_TURNS)?
-        .find(doc! { "guild_id": guild_id, "expiresAt": { "$gt": DateTime::now() } })
+fn ai_context_filter(
+    guild_id: &str,
+    channel_id: &str,
+    user_id: Option<&str>,
+    now: DateTime,
+) -> Document {
+    let mut filter = doc! { "guild_id": guild_id, "payload.channel.id": channel_id, "expiresAt": { "$gt": now } };
+    if let Some(user) = user_id {
+        filter.insert("request_user_id", user);
+    }
+    filter
+}
+
+/// A member's recent turns and the current channel's recent turns are combined.
+/// Other channels' raw messages are never replayed to the model.
+pub async fn recent_ai_context(
+    guild_id: &str,
+    user_id: &str,
+    channel_id: &str,
+) -> mongodb::error::Result<Vec<Document>> {
+    let collection = get_collection(AI_TURNS)?;
+    let now = DateTime::now();
+    let user_filter = ai_context_filter(guild_id, channel_id, Some(user_id), now);
+    let channel_filter = ai_context_filter(guild_id, channel_id, None, now);
+    let user: Vec<Document> = collection
+        .find(user_filter)
         .sort(doc! { "createdAt": -1, "_id": -1 })
-        .limit(limit)
+        .limit(28)
         .await?
         .try_collect()
         .await?;
+    let channel: Vec<Document> = collection
+        .find(channel_filter)
+        .sort(doc! { "createdAt": -1, "_id": -1 })
+        .limit(12)
+        .await?
+        .try_collect()
+        .await?;
+    let mut docs = user.into_iter().chain(channel).collect::<Vec<_>>();
+    docs.sort_by(|a, b| {
+        a.get_datetime("createdAt")
+            .ok()
+            .cmp(&b.get_datetime("createdAt").ok())
+            .then_with(|| {
+                a.get("_id")
+                    .map(Bson::to_string)
+                    .cmp(&b.get("_id").map(Bson::to_string))
+            })
+    });
+    docs.dedup_by(|a, b| a.get("_id") == b.get("_id"));
     Ok(docs
         .into_iter()
-        .rev()
         .filter_map(|doc| doc.get_document("payload").ok().cloned())
         .collect())
 }
 
-/// Read the old embedded history only while a reviewed migration is pending.
-/// Turns without a reliable timestamp are excluded from AI context, not silently assigned a new lifetime.
-pub async fn recent_legacy_turns(
-    guild_id: &str,
-    limit: i64,
-) -> mongodb::error::Result<Vec<Document>> {
-    let Some(doc) = get_collection(LEGACY_MESSAGES)?
-        .find_one(guild_filter(guild_id))
-        .projection(doc! { "messages": { "$slice": -limit } })
-        .await?
-    else {
-        return Ok(Vec::new());
-    };
-    let cutoff = retention::cutoff(DateTime::now()).timestamp_millis();
-    let turns = doc
-        .get_array("messages")
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Bson::as_document)
-        .filter(|turn| legacy_timestamp_millis(turn).is_some_and(|time| time >= cutoff))
-        .cloned()
-        .collect();
-    Ok(turns)
-}
-
-pub fn legacy_timestamp_millis(turn: &Document) -> Option<i64> {
-    if let Ok(value) = turn.get_i64("timestamp") {
-        return value.checked_mul(1_000);
-    }
-    if let Ok(value) = turn.get_i32("timestamp") {
-        return Some(i64::from(value) * 1_000);
-    }
-    if let Ok(value) = turn.get_datetime("timestamp") {
-        return Some(value.timestamp_millis());
-    }
-    if let Ok(value) = turn.get_str("timestamp") {
-        return chrono::DateTime::parse_from_rfc3339(value)
-            .ok()
-            .map(|time| time.timestamp_millis());
-    }
-    None
-}
-
 pub async fn delete_guild_ai_history(guild_id: &str) -> mongodb::error::Result<()> {
     get_collection(AI_TURNS)?
+        .delete_many(guild_filter(guild_id))
+        .await?;
+    get_collection(crate::commands::ai::memory::COLLECTION)?
         .delete_many(guild_filter(guild_id))
         .await?;
     get_collection(LEGACY_MESSAGES)?
@@ -357,6 +385,9 @@ pub async fn delete_guild_data(guild_id: &str) -> mongodb::error::Result<()> {
 pub async fn delete_user_data(user_id: &str) -> mongodb::error::Result<()> {
     get_collection(AI_TURNS)?
         .delete_many(user_turn_filter(user_id))
+        .await?;
+    get_collection(crate::commands::ai::memory::COLLECTION)?
+        .delete_many(doc! { "user_id": user_id })
         .await?;
     let legacy = get_collection(LEGACY_MESSAGES)?;
     let mut cursor = legacy
@@ -403,22 +434,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_timestamp_formats() {
-        assert_eq!(
-            legacy_timestamp_millis(&doc! { "timestamp": 1_700_000_000_i64 }),
-            Some(1_700_000_000_000)
-        );
-        assert_eq!(
-            legacy_timestamp_millis(&doc! { "timestamp": "2023-11-14T22:13:20Z" }),
-            Some(1_700_000_000_000)
-        );
-        assert_eq!(
-            legacy_timestamp_millis(&doc! { "timestamp": "unknown" }),
-            None
-        );
-    }
-
-    #[test]
     fn new_turn_uses_bson_dates_and_scoped_ids() {
         let created = DateTime::from_millis(1_700_000_000_000);
         let turn = new_ai_turn(
@@ -435,6 +450,18 @@ mod tests {
             turn.get_datetime("expiresAt").unwrap(),
             &retention::expires_at(created)
         );
+    }
+
+    #[test]
+    fn ai_context_never_queries_other_channels_or_guilds() {
+        let now = DateTime::from_millis(1_700_000_000_000);
+        let user = ai_context_filter("guild-a", "channel-b", Some("user-c"), now);
+        assert_eq!(user.get_str("guild_id").unwrap(), "guild-a");
+        assert_eq!(user.get_str("payload.channel.id").unwrap(), "channel-b");
+        assert_eq!(user.get_str("request_user_id").unwrap(), "user-c");
+        let channel = ai_context_filter("guild-a", "channel-b", None, now);
+        assert_eq!(channel.get_str("payload.channel.id").unwrap(), "channel-b");
+        assert!(!channel.contains_key("request_user_id"));
     }
 
     #[test]

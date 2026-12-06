@@ -245,6 +245,7 @@ async fn main() {
         commands::ai::disapprove::disapprove(),
         commands::ai::delete_memory::delete_memory(),
         commands::ai::delete_my_data::delete_my_data(),
+        commands::ai::memory::memory(),
         commands::ai::change_prompt::change_prompt(),
         commands::ai::get_prompt::get_prompt(),
         commands::ai::remove_prompt::remove_prompt(),

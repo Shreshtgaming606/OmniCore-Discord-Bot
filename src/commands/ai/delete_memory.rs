@@ -18,7 +18,7 @@ pub(crate) async fn delete_memory(ctx: CustomContext<'_>) -> Result<(), Error> {
 
     ctx.send(build_message_reply(
         "Deleted Memories",
-        "Successfully deleted all memories (for this server) from the bot.",
+        "Deleted this server's AI conversation turns and explicitly saved member memories.",
         Colour::from_rgb(0, 255, 0),
         false,
     ))
